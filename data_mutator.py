@@ -1366,6 +1366,23 @@ class DataMutator:
         bank = copy.deepcopy(self.base_bank_statement)
         self._remove_transactions_by_tag(bank, config["tag"])
 
+        if transaction_type == "bnpl":
+            providers = [keyword.casefold() for keyword in config["keywords"]]
+            for account in bank["override_accounts"]:
+                if "transactions" not in account:
+                    continue
+                account["transactions"] = [
+                    txn
+                    for txn in account["transactions"]
+                    if not (
+                        txn["amount"] < 0
+                        and any(
+                            provider in txn.get("description", "").casefold()
+                            for provider in providers
+                        )
+                    )
+                ]
+
         # Tag-based removal alone leaves payroll/loan/crypto deposits that exceed
         # the 50%-of-monthly-income threshold the question actually tests against.
         monthly_income = 0.0
