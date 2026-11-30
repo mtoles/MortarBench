@@ -5,9 +5,6 @@ import os
 import re
 from pathlib import Path
 
-from eval import flatten_plaid_transactions
-from llm import call_llm_wrapper
-
 
 def latest_paper_dir(results_root="results"):
     """Return the highest-numbered `paperN[_suffix]` directory under results_root."""
@@ -253,6 +250,9 @@ def analyze_failures(input_path: str, model_id: str = "gemini-3-pro-preview", li
         limit: Optional limit on number of failures to analyze
         txn_only: If True, only analyze failures with answer_type == "txn_id_list".
     """
+    from eval import flatten_plaid_transactions
+    from llm import call_llm_wrapper
+
     # Resolve the results jsonl regardless of which model produced it
     # (e.g. gpt-5_results.jsonl, gemini-3.1-pro-preview_results.jsonl).
     input_dir = Path(input_path)

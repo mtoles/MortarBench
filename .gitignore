@@ -12,9 +12,24 @@ old
 data
 faiss_index_bge
 faiss_index_bge_semantic
-overleaf-old
 *.pdf
 overleaf/_minted
 *.png
 *.latexmkrc
-packages/.cache/
+
+# Local archives and reproducible build products
+/.archive/
+/.cache/
+/joblib_cache/
+/tmp/
+/paper/figs/
+/overleaf/*.aux
+/overleaf/*.bbl
+/overleaf/*.blg
+/overleaf/*.fdb_latexmk
+/overleaf/*.fls
+/overleaf/*.log
+/overleaf/*.out
+/overleaf/*.synctex.gz
+!/overleaf/figs/main.png
+!/overleaf/figs/dataset.png

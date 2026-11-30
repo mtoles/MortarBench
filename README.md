@@ -25,7 +25,45 @@ GEMINI_API_KEY=...
 
 LLM calls are cached with `joblib`; set `DISABLE_LLM_CACHE=1` to force fresh samples.
 
-## Reproducing the main experiment
+## Rebuilding MortarBench v3
+
+Install the Python dependencies above and a TeX distribution with `latexmk`,
+`pdflatex`, BibTeX, and the ACL template's LaTeX dependencies. From the repo
+root, with the virtual environment activated, run:
+
+```bash
+MPLBACKEND=Agg bash overleaf/compile.sh
+python3 paper/get_dataset_stats.py
+```
+
+This rebuilds the PDF, main results table, bias and stochasticity appendices,
+and generated figures from the saved predictions. It requires no provider
+credentials. The dataset statistics script prints the numbers used in Table 1.
+The failure-mode table records the authors' manual classifications.
+
+The frozen inputs live in the local, private
+`.archive/mortarbench-v3-inputs.tar.gz` bundle. To restore them into a fresh
+checkout after copying the bundle and its checksum to `.archive/`, run:
+
+```bash
+(cd .archive && sha256sum -c mortarbench-v3-inputs.tar.gz.sha256)
+tar -xzf .archive/mortarbench-v3-inputs.tar.gz
+```
+
+The bundle contains the official test cases, the names and money-transfer bias
+sets, the paper 10/12/13 and bias prediction snapshots, the RAG and failure
+analysis results, and the Selling Guide and semantic FAISS index. It is local
+to this workspace and excluded from Git. Historical launchers with model and
+provider settings are under `.archive/launchers/`. Run them from the repo root
+after reviewing their arguments and output paths. Superseded experiments and
+demo files are under `.archive/superseded/`, and raw Fairway exports are
+under `.archive/restricted/`.
+
+To exercise the generator with the curated questions while preserving the frozen
+cases, run `python3 generate_test_cases.py --dataset_path regenerated`. The
+saved dataset remains the input for rebuilding the published results.
+
+## Running fresh model evaluations
 
 Run a baseline and a CRIT (`threshold`) evaluation per model:
 
@@ -34,8 +72,10 @@ python3 eval.py --seed 2 --model_id gpt-5 --model_type baseline  --results_dir m
 python3 eval.py --seed 2 --model_id gpt-5 --model_type threshold --confidence_threshold 5 --results_dir main
 ```
 
-Repeat for `claude-sonnet-4-6` and `gemini-3.1-pro-preview`. Results are written
-to `main/<model>/<type>/<timestamp>/*.jsonl`.
+Repeat for `claude-sonnet-4-6` and `gemini-3.1-pro-preview`. Results are written under
+`results/main/rephrased_question/<model>/<type>/<timestamp>/`. The commands
+above are example live runs. The paper uses multiple seeds, additional models,
+and separate threshold, RAG, and bias experiments.
 
 ## Citation
 
