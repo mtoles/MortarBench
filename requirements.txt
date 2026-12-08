@@ -17,3 +17,5 @@ langchain-experimental
 numpy
 scipy
 pydantic
+inspect-ai
+datasets

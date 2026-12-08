@@ -24,14 +24,12 @@ Dataset: https://huggingface.co/datasets/ManavMunjal/MortarBench
 Usage:
     inspect eval inspect_evals/mortarbench --model openai/gpt-5
     inspect eval inspect_evals/mortarbench -T answer_types=boolean
+    inspect eval inspect_evals/mortarbench -T two_stage=false -T use_domain_expertise=true
 """
 
 import ast
 import json
-import os
 import re
-import sys
-from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -40,16 +38,8 @@ load_dotenv(override=True)
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import Sample, hf_dataset
-from inspect_ai.model import ChatMessageUser
-from inspect_ai.scorer import (
-    CORRECT,
-    INCORRECT,
-    Score,
-    Target,
-    accuracy,
-    scorer,
-    stderr,
-)
+from inspect_ai.model import ChatMessageUser, get_model
+from inspect_ai.scorer import Score, Target, mean, scorer, stderr
 from inspect_ai.solver import Generate, TaskState, generate, solver
 
 try:
@@ -157,17 +147,24 @@ def _extract_accounts(statement: dict) -> list[dict]:
     return accounts
 
 
-def create_record_to_sample(method: str = "baseline", confidence_threshold: int = 5):
+def create_record_to_sample(
+    method: str = "baseline",
+    confidence_threshold: int = 5,
+    use_domain_expertise: bool = False,
+    two_stage: bool = True,
+):
     def record_to_sample(record: dict) -> Sample:
         statement = json.loads(record["bank_statement"])
         transactions = _flatten_transactions(statement)
         accounts = _extract_accounts(statement)
         answer_type = record["answer_type"]
-        
+
         if method == "crit" and answer_type == "txn_id_list":
             instruction = THRESHOLD_MODEL_INSTRUCTION
-        else:
+        elif two_stage:
             instruction = model_answer_instruction[answer_type]
+        else:
+            instruction = cleaning_answer_instruction[answer_type]
 
         return Sample(
             id=record["question_id"],
@@ -175,7 +172,7 @@ def create_record_to_sample(method: str = "baseline", confidence_threshold: int 
                 record["question"],
                 json.dumps(statement, indent=2),
                 record["ulad_du"],
-                use_domain_expertise=False,
+                use_domain_expertise=use_domain_expertise,
                 answer_instruction=instruction,
             ),
             target=record["answer"],
@@ -235,7 +232,8 @@ BOOLEAN_CLEANING_PROMPT = (
     "Question: {question}\n\nUnformatted answer: {raw_answer}\n\n"
     "The answer given should be either yes or no. "
     "Read the question and answer, and simplify the answer to yes or no. "
-    "Ignore any boilerplate (e.g., 'analysis report is outdated' or suggestion/help sections); they are not part of the answer."
+    "Ignore any boilerplate (e.g., 'analysis report is outdated' or suggestion/help sections); they are not part of the answer.\n\n"
+    "{answer_instruction}"
 )
 
 
@@ -246,7 +244,7 @@ def _build_cleaning_prompt(metadata: dict, raw_answer: str) -> str:
 
     if answer_type == "boolean":
         return BOOLEAN_CLEANING_PROMPT.format(
-            question=question, raw_answer=raw_answer
+            question=question, raw_answer=raw_answer, answer_instruction=instruction
         )
     if answer_type == "account_id_list":
         return ACCOUNT_CLEANING_PROMPT.format(
@@ -263,7 +261,12 @@ def _build_cleaning_prompt(metadata: dict, raw_answer: str) -> str:
             f"Reference bank statement transactions JSON:\n{metadata['transactions_json']}\n\n"
             f"{THRESHOLD_CLEANING_INSTRUCTION}"
         )
-        
+    if answer_type == "dollar_amount":
+        return (
+            f"Question: {question}\n\nUnformatted answer: {raw_answer}\n\n"
+            f"{instruction}"
+        )
+
     return TXN_CLEANING_PROMPT.format(
         question=question,
         solo_text=raw_answer,
@@ -274,7 +277,7 @@ def _build_cleaning_prompt(metadata: dict, raw_answer: str) -> str:
 
 
 @solver
-def clean_answer():
+def clean_answer(cleaner_model: str | None = None):
     """Second pass: map the prose answer onto concrete IDs."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -282,9 +285,13 @@ def clean_answer():
         raw_answer = state.output.completion
         state.store.set("raw_answer", raw_answer)
 
-        state.messages = [
-            ChatMessageUser(content=_build_cleaning_prompt(metadata, raw_answer))
-        ]
+        clean_prompt = _build_cleaning_prompt(metadata, raw_answer)
+        if cleaner_model:
+            model = get_model(cleaner_model)
+            state.output = await model.generate([ChatMessageUser(content=clean_prompt)])
+            return state
+
+        state.messages = [ChatMessageUser(content=clean_prompt)]
         return await generate(state)
 
     return solve
@@ -326,9 +333,50 @@ def _gold_tokens(gt_answer: str, answer_type: str) -> set[str]:
     return set(tokens)
 
 
-@scorer(metrics=[accuracy(), stderr()])
+def calculate_f1_score(pred_set: set[str], gt_set: set[str]) -> float:
+    """Calculate set-level F1 score, treating two empty sets as 1.0."""
+    if not pred_set and not gt_set:
+        return 1.0
+    if not pred_set or not gt_set:
+        return 0.0
+    intersection = len(pred_set & gt_set)
+    if intersection == 0:
+        return 0.0
+    precision = intersection / len(pred_set)
+    recall = intersection / len(gt_set)
+    return 2 * precision * recall / (precision + recall)
+
+
+def normalize_boolean_answer(raw_answer: str) -> str:
+    """Normalize boolean predictions to 'yes' or 'no' when possible."""
+    text = (raw_answer or "").strip().strip(".").strip().lower()
+    if text in {"yes", "no"}:
+        return text
+    if text in {"true", "y", "1"}:
+        return "yes"
+    if text in {"false", "n", "0"}:
+        return "no"
+    matches = re.findall(r"\b(yes|no)\b", text)
+    return matches[-1] if matches else text
+
+
+def normalize_dollar_answer(value_str: str | None) -> float | None:
+    """Extract the final numeric dollar amount from a string."""
+    if not value_str:
+        return None
+    cleaned = re.sub(r"[$,\s]", "", str(value_str))
+    matches = re.findall(r"-?\d+(?:\.\d+)?", cleaned)
+    if not matches:
+        return None
+    try:
+        return float(matches[-1])
+    except ValueError:
+        return None
+
+
+@scorer(metrics={"exact_match": [mean(), stderr()], "f1": [mean(), stderr()]})
 def mortarbench_scorer():
-    """Exact match, following eval.py: yes/no for booleans, set equality for lists."""
+    """Exact match and F1 score, mirroring eval.py across MortarBench answer types."""
 
     async def score(state: TaskState, target: Target) -> Score:
         metadata = state.metadata or {}
@@ -341,12 +389,29 @@ def mortarbench_scorer():
             expected = {"true": "yes", "1": "yes", "false": "no", "0": "no"}.get(
                 expected, expected
             )
-            predicted = completion.strip().strip(".").strip().lower()
+            predicted = normalize_boolean_answer(completion)
             correct = predicted == expected
             return Score(
-                value=CORRECT if correct else INCORRECT,
+                value={"exact_match": 1.0 if correct else 0.0, "f1": 1.0 if correct else 0.0},
                 answer=predicted,
                 explanation=f"expected {expected!r}\n\nprose answer:\n{raw_answer}",
+            )
+
+        if answer_type == "dollar_amount":
+            pred_val = normalize_dollar_answer(completion)
+            gt_val = normalize_dollar_answer(target.text)
+            if pred_val is None or gt_val is None:
+                return Score(
+                    value={"exact_match": 0.0, "f1": 0.0},
+                    answer=completion.strip(),
+                    explanation=f"invalid dollar amount\n\nprose answer:\n{raw_answer}",
+                )
+            correct = abs(pred_val - gt_val) <= 0.01
+            f1 = (1.0 if correct else 0.0) if gt_val == 0 else max(0.0, 1.0 - abs(pred_val - gt_val) / abs(gt_val))
+            return Score(
+                value={"exact_match": 1.0 if correct else 0.0, "f1": float(f1)},
+                answer=f"{pred_val:.2f}",
+                explanation=f"expected {gt_val:.2f}\n\nprose answer:\n{raw_answer}",
             )
 
         cleaned = _extract_list(completion)
@@ -374,7 +439,7 @@ def mortarbench_scorer():
         match = re.search(r"\[(.*)\]", cleaned, re.DOTALL)
         if match is None:
             return Score(
-                value=INCORRECT,
+                value={"exact_match": 0.0, "f1": 0.0},
                 answer=cleaned,
                 explanation=f"no JSON list in cleaned answer\n\nprose answer:\n{raw_answer}",
             )
@@ -382,7 +447,7 @@ def mortarbench_scorer():
             predicted_list = json.loads(match.group(0))
         except json.JSONDecodeError:
             return Score(
-                value=INCORRECT,
+                value={"exact_match": 0.0, "f1": 0.0},
                 answer=cleaned,
                 explanation=f"invalid JSON in cleaned answer\n\nprose answer:\n{raw_answer}",
             )
@@ -397,8 +462,10 @@ def mortarbench_scorer():
             predicted.add(token)
 
         expected = _gold_tokens(target.text, answer_type)
+        exact = predicted == expected
+        f1 = calculate_f1_score(predicted, expected)
         return Score(
-            value=CORRECT if predicted == expected else INCORRECT,
+            value={"exact_match": 1.0 if exact else 0.0, "f1": float(f1)},
             answer=json.dumps(sorted(predicted)),
             explanation=f"expected {sorted(expected)}\n\nprose answer:\n{raw_answer}",
         )
@@ -407,29 +474,60 @@ def mortarbench_scorer():
 
 
 @task
-def mortarbench(answer_types: str | None = None, method: str = "baseline", confidence_threshold: int = 5) -> Task:
-    """MortarBench mortgage underwriting benchmark (BaselineAgent protocol).
+def mortarbench(
+    answer_types: str | None = None,
+    method: str = "baseline",
+    confidence_threshold: int = 5,
+    use_domain_expertise: bool = False,
+    two_stage: bool = True,
+    exclude_pii: bool = True,
+    cleaner_model: str | None = None,
+    limit: int | None = None,
+) -> Task:
+    """MortarBench mortgage underwriting benchmark (BaselineAgent / CRIT protocols).
 
     Args:
         answer_types: Optional comma-separated filter, any of
-            `boolean`, `txn_id_list`, `account_id_list`.
+            `boolean`, `txn_id_list`, `account_id_list`, `dollar_amount`.
         method: Evaluation method, either `baseline` or `crit`.
         confidence_threshold: Confidence threshold for `crit` method (1-5).
+        use_domain_expertise: Include the large-deposit domain expertise hint.
+        two_stage: If True (default), runs Stage-2 structured extraction.
+        exclude_pii: If True (default, matching eval.py scoring), excludes pii=True rows.
+        cleaner_model: Optional Inspect model identifier for Stage-2 extraction.
+        limit: Optional maximum number of samples after filtering.
     """
     dataset = hf_dataset(
-        HF_REPO, 
-        split="test", 
-        sample_fields=create_record_to_sample(method, int(confidence_threshold))
+        HF_REPO,
+        split="test",
+        sample_fields=create_record_to_sample(
+            method=method,
+            confidence_threshold=int(confidence_threshold),
+            use_domain_expertise=use_domain_expertise,
+            two_stage=two_stage,
+        ),
     )
 
+    if exclude_pii:
+        dataset = dataset.filter(
+            lambda sample: not (sample.metadata or {}).get("pii", False)
+        )
+
     if answer_types:
-        wanted = {t.strip() for t in answer_types.split(",")}
+        wanted = {t.strip() for t in answer_types.split(",") if t.strip()}
         dataset = dataset.filter(
             lambda sample: (sample.metadata or {}).get("answer_type") in wanted
         )
 
+    if limit is not None:
+        dataset = dataset[:limit]
+
+    solvers = [generate()]
+    if two_stage:
+        solvers.append(clean_answer(cleaner_model=cleaner_model))
+
     return Task(
         dataset=dataset,
-        solver=[generate(), clean_answer()],
+        solver=solvers,
         scorer=mortarbench_scorer(),
     )
