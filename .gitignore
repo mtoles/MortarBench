@@ -16,6 +16,8 @@ faiss_index_bge_semantic
 overleaf/_minted
 *.png
 *.latexmkrc
+agents/
+AGENTS.md
 
 # Local archives and reproducible build products
 /.archive/
