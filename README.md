@@ -77,6 +77,24 @@ Repeat for `claude-sonnet-4-6` and `gemini-3.1-pro-preview`. Results are written
 above are example live runs. The paper uses multiple seeds, additional models,
 and separate threshold, RAG, and bias experiments.
 
+## Running with Inspect AI (Hugging Face: `ManavMunjal/MortarBench`)
+
+Evaluate models directly against `ManavMunjal/MortarBench` using the Inspect AI task in [`inspect_evals/mortarbench/mortarbench.py`](inspect_evals/mortarbench/mortarbench.py):
+
+```bash
+# Default two-stage evaluation (Stage 1 reasoning + Stage 2 extraction, excluding PII rows)
+inspect eval inspect_evals/mortarbench --model google/gemini-2.5-flash
+
+# Run CRIT confidence-threshold evaluation
+inspect eval inspect_evals/mortarbench --model openai/gpt-5 -T method=crit -T confidence_threshold=5
+
+# Single-stage evaluation, domain expertise hint, or answer_type filter
+inspect eval inspect_evals/mortarbench --model anthropic/claude-sonnet-4-5 -T two_stage=false -T use_domain_expertise=true -T answer_types=boolean --limit 10
+
+# Inspect interactive evaluation logs
+inspect view
+```
+
 ## Citation
 
 ```bibtex
